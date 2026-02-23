@@ -1,0 +1,63 @@
+---
+name: publish
+on:
+  workflow_call:
+    inputs:
+      container-registry:
+        description: Container registry hostname (e.g. ghcr.io, docker.io)
+        type: string
+      container-username:
+        description: Registry username
+        type: string
+      goreleaser-version:
+        description: Version of GoReleaser Action to use
+        type: string
+        default: ~> v2
+    secrets:
+      CONTAINER_PASSWORD:
+        description: Registry password or token for authentication
+      GPG_PRIVATE_KEY:
+        description: GPG private key for signing releases
+        required: true
+      GPG_PASSPHRASE:
+        description: Passphrase for the GPG private key
+        required: true
+permissions:
+  contents: write
+  packages: write
+jobs:
+  goreleaser:
+    name: Publish artefacts to GitHub
+    runs-on: ubuntu-latest
+    steps:
+    - name: Login to GHCR
+      if: inputs.container-registry != ''
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ${{ inputs.container-registry }}
+        username: ${{ inputs.container-username }}
+        password: ${{ secrets.CONTAINER_PASSWORD }}
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        # GoReleaser reads the full history and tags to build the changelog.
+        fetch-depth: 0
+    - name: Setup Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: stable
+    - name: Import GPG keys
+      id: import_gpg
+      uses: crazy-max/ghaction-import-gpg@e89d40939c28e39f97cf32126055eeae86ba74ec # v6.3.0
+      with:
+        gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+        passphrase: ${{ secrets.GPG_PASSPHRASE }}
+    - name: Run goreleaser
+      uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+      with:
+        version: ${{ inputs.goreleaser-version }}
+        args: release --clean
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}

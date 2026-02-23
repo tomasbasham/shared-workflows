@@ -1,0 +1,110 @@
+---
+name: terraform
+on:
+  workflow_call:
+    inputs:
+      enable-snyk:
+        description: Enable Snyk IaC scanning (requires SNYK_TOKEN secret)
+        type: boolean
+        default: true
+      enable-report:
+        description: Enable results reporting to PR comments
+        type: boolean
+        default: false
+      module-directory:
+        description: Directory containing Terraform modules
+        type: string
+        default: .
+      tf-version:
+        description: Terraform version to use
+        type: string
+        required: true
+      trivy-severity:
+        description: Severity levels for Trivy scanning
+        type: string
+        default: CRITICAL,HIGH
+    secrets:
+      SNYK_TOKEN:
+        description: Snyk authentication token
+        required: false
+      TF_API_TOKEN:
+        description: Terraform Cloud API token (optional, for remote state and module access)
+        required: false
+permissions:
+  actions: read
+  contents: read
+  pull-requests: write
+  security-events: write
+jobs:
+  terraform-checks:
+    name: Run Terraform checks
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Run tftest
+      uses: kapetndev/tftest-action@ff719ba3fe38053cafdb7de844b784f831846c45 # v0.1.0
+      env:
+        TF_INPUT: 0
+        TF_IN_AUTOMATION: 1
+        TF_API_TOKEN: ${{ secrets.TF_API_TOKEN }}
+      with:
+        working-directory: ${{ inputs.module-directory }}
+        terraform-version: ${{ inputs.tf-version }}
+        additional-args: -r --skip-lint --out tftest-results.json
+    - name: Run Trivy in IaC mode
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        scan-ref: ${{ inputs.module-directory }}
+        scan-type: config
+        hide-progress: true
+        format: sarif
+        output: trivy-results.sarif
+        severity: ${{ inputs.trivy-severity }}
+    # The secrets context is not available in a step condition, and a step's own
+    # env is not visible to its own condition, so record whether a token exists.
+    - name: Check for Snyk token
+      id: snyk-token
+      if: inputs.enable-snyk
+      env:
+        SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+      run: |
+        if [ -n "${SNYK_TOKEN}" ]; then
+          echo "present=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::notice::SNYK_TOKEN is not set, skipping Snyk IaC"
+        fi
+    - name: Run Snyk IaC
+      if: inputs.enable-snyk && steps.snyk-token.outputs.present == 'true'
+      uses: snyk/actions/iac@9adf32b1121593767fc3c057af55b55db032dc04 # v1.0.0
+      with:
+        file: ${{ inputs.module-directory }}
+        sarif: true
+        args: --sarif-file-output=snyk-results.sarif --report
+      env:
+        SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+      continue-on-error: true
+    - name: Report results
+      # Pull requests from forks get a read-only token and cannot comment.
+      if: >-
+        inputs.enable-report && hashFiles('tftest-results.json') != '' &&
+        (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      uses: tomasbasham/terraform-report-action@a35381451ce62c5531fc228defaed1a55fefd643 # v0.1.0
+      with:
+        module-directory: ${{ inputs.module-directory }}
+    - name: Upload Trivy SARIF
+      if: always() && hashFiles('trivy-results.sarif') != ''
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      with:
+        sarif_file: trivy-results.sarif
+        category: trivy
+      continue-on-error: true
+    - name: Upload Snyk SARIF
+      if: always() && hashFiles('snyk-results.sarif') != ''
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      with:
+        sarif_file: snyk-results.sarif
+        category: snyk
+      continue-on-error: true

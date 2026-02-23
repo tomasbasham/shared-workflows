@@ -1,0 +1,34 @@
+---
+name: test
+on:
+  workflow_call:
+    inputs:
+      ruby-version:
+        description: Ruby version to test against
+        type: string
+        default: .ruby-version
+      runs-on:
+        description: Operating system to test against
+        type: string
+        default: ubuntu-latest
+      test-command:
+        description: Command to run tests
+        type: string
+        default: bundle exec rspec
+permissions:
+  contents: read
+jobs:
+  test:
+    name: Run tests
+    runs-on: ${{ inputs.runs-on }}
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Setup Ruby
+      uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+      with:
+        ruby-version: ${{ inputs.ruby-version }}
+        bundler-cache: true
+    - run: ${{ inputs.test-command }}

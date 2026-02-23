@@ -1,0 +1,127 @@
+---
+name: auto-merge
+on:
+  workflow_call:
+    inputs:
+      auto-merge-github-actions:
+        description: Auto-merge GitHub Actions updates
+        type: boolean
+        default: true
+      auto-merge-semver-minor:
+        description: Auto-merge minor version updates
+        type: boolean
+        default: false
+      auto-merge-semver-patch:
+        description: Auto-merge patch version updates
+        type: boolean
+        default: true
+      retries:
+        description: Number of retry attempts to enable auto-merge if it fails due to pending status checks
+        type: number
+        default: 8
+      retry-interval:
+        description: Base interval (in seconds) between retry attempts, with exponential backoff
+        type: number
+        default: 2
+      merge-method:
+        description: Merge method to use (merge, squash, rebase)
+        type: string
+        default: merge
+    secrets:
+      AUTO_MERGE_TOKEN:
+        description: Optional token used to approve and merge instead of GITHUB_TOKEN. Store it as a Dependabot secret. Required for merge queues.
+        required: false
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  check-can-auto-merge:
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.triggering_actor == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    name: Check if PR can be auto-merged
+    runs-on: ubuntu-latest
+    outputs:
+      can-auto-merge: ${{ steps.can-auto-merge.outputs.approve }}
+    steps:
+    - name: Fetch Dependabot metadata
+      uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+      id: dependabot-metadata
+      with:
+        github-token: ${{ secrets.GITHUB_TOKEN }}
+    - name: Determine if auto-merge criteria are met
+      id: can-auto-merge
+      env:
+        UPDATE_TYPE: ${{ steps.dependabot-metadata.outputs.update-type }}
+        ECOSYSTEM: ${{ steps.dependabot-metadata.outputs.package-ecosystem }}
+        MERGE_ACTIONS: ${{ inputs.auto-merge-github-actions }}
+        MERGE_PATCH: ${{ inputs.auto-merge-semver-patch }}
+        MERGE_MINOR: ${{ inputs.auto-merge-semver-minor }}
+      run: |
+        ENABLE_AUTO_MERGE=false
+
+        # Check if GitHub Actions updates should be auto-merged
+        if [[ "${MERGE_ACTIONS}" == "true" && "${ECOSYSTEM}" == "github_actions" ]]; then
+          ENABLE_AUTO_MERGE=true
+        fi
+
+        # Check if patch updates should be auto-merged
+        if [[ "${MERGE_PATCH}" == "true" && "${UPDATE_TYPE}" == "version-update:semver-patch" ]]; then
+          ENABLE_AUTO_MERGE=true
+        fi
+
+        # Check if minor updates should be auto-merged
+        if [[ "${MERGE_MINOR}" == "true" && "${UPDATE_TYPE}" == "version-update:semver-minor" ]]; then
+          ENABLE_AUTO_MERGE=true
+        fi
+
+        echo "approve=${ENABLE_AUTO_MERGE}" >> "$GITHUB_OUTPUT"
+  auto-merge:
+    needs: check-can-auto-merge
+    if: >-
+      needs.check-can-auto-merge.outputs.can-auto-merge == 'true' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.triggering_actor == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    name: Auto merge pull requests
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN || secrets.GITHUB_TOKEN }}
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+    - name: Approve pull request
+      run: |
+        gh api --method POST "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" \
+          -f commit_id="${HEAD_SHA}" \
+          -f event=APPROVE \
+          -f body="🤖 Auto-merge approved - will merge after required checks pass."
+    - name: Enable auto-merge for Dependabot PR
+      env:
+        MAX_ATTEMPTS: ${{ inputs.retries }}
+        INTERVAL: ${{ inputs.retry-interval }}
+        MERGE_METHOD: ${{ inputs.merge-method }}
+      run: |
+        case "${MERGE_METHOD}" in
+          merge|squash|rebase) ;;
+          *) echo "Invalid merge-method: ${MERGE_METHOD}"; exit 1 ;;
+        esac
+
+        for i in $(seq 1 "${MAX_ATTEMPTS}"); do
+          echo "Attempt $i to enable auto-merge..."
+
+          if gh pr merge --auto "--${MERGE_METHOD}" --match-head-commit "${HEAD_SHA}" "${PR_URL}"; then
+            echo "✅ Auto-merge enabled!"
+            exit 0
+          fi
+
+          SLEEP_TIME=$(( INTERVAL * 2 ** (i - 1) ))
+          echo "Unable to enable auto-merge. Waiting ${SLEEP_TIME} seconds before retrying..."
+          sleep "${SLEEP_TIME}"
+        done
+
+        echo "❌ Failed to enable auto-merge after ${MAX_ATTEMPTS} attempts"
+        gh pr comment "${PR_URL}" --body "❌ Failed to enable auto-merge. Please check the required status checks and try merging manually."
+        exit 1
